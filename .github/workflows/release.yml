@@ -38,6 +38,12 @@ jobs:
             echo "RELEASE_VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
           fi
           make app
+      - name: Sign app with the DiskMap release certificate
+        if: github.ref_type == 'tag'
+        env:
+          DISKMAP_SIGNING_P12: ${{ secrets.DISKMAP_SIGNING_P12 }}
+          DISKMAP_SIGNING_PASSWORD: ${{ secrets.DISKMAP_SIGNING_PASSWORD }}
+        run: bash scripts/sign.sh release
       - name: Sign ZIP and appcast with Sparkle
         if: github.ref_type == 'tag'
         env:

@@ -3,3 +3,4 @@
 "NSDownloadsFolderUsageDescription" = "DiskMap measures file sizes in Downloads to build the disk map.";
 "NSRemovableVolumesUsageDescription" = "DiskMap measures file sizes on this removable volume to build the disk map.";
 "NSNetworkVolumesUsageDescription" = "DiskMap measures file sizes on this network volume to build the disk map.";
+"NSAppleEventsUsageDescription" = "DiskMap asks Finder to move the selected item to Trash when access is denied.";

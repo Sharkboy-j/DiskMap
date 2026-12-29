@@ -82,6 +82,7 @@ impl Entry {
     }
 }
 
+#[derive(Clone)]
 pub struct Snapshot {
     pub tree: Entry,
     pub scanning: Option<PathBuf>,
@@ -130,9 +131,10 @@ fn excluded(root: &Path, path: &Path) -> bool {
 
 #[derive(Default)]
 struct Shared {
-    latest: Mutex<Option<Snapshot>>,
+    latest: Mutex<Option<Arc<Snapshot>>>,
     changes: Mutex<Changes>,
     stopped: AtomicBool,
+    paused: AtomicBool,
 }
 
 pub struct Scan {
@@ -142,7 +144,7 @@ pub struct Scan {
 
 impl Drop for Scan {
     fn drop(&mut self) {
-        self.shared.stopped.store(true, Ordering::Relaxed);
+        self.stop();
     }
 }
 
@@ -173,8 +175,26 @@ impl Scan {
             .expect("не удалось запустить сканирование");
     }
 
-    pub fn take(&self) -> Option<Snapshot> {
-        self.shared.latest.lock().unwrap().take()
+    pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.shared.latest.lock().unwrap().clone()
+    }
+
+    pub fn stop(&self) {
+        self.shared.stopped.store(true, Ordering::Relaxed);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn interruption(&self) -> Option<&'static str> {
+        if self.shared.stopped.load(Ordering::Relaxed) {
+            Some("stopped")
+        } else if self.shared.paused.load(Ordering::Relaxed) {
+            Some("paused")
+        } else {
+            None
+        }
     }
 
     pub fn changed(&self, path: &Path) {
@@ -237,6 +257,9 @@ impl Worker {
                 self.send(tree.clone(), None);
             }
             thread::sleep(Duration::from_millis(750));
+            if self.stopped() {
+                return;
+            }
             let changes = std::mem::take(&mut *self.shared.changes.lock().unwrap());
             rescan = changes.rescan;
             if rescan == false
@@ -249,6 +272,11 @@ impl Worker {
     }
 
     fn stopped(&self) -> bool {
+        while self.shared.paused.load(Ordering::Relaxed)
+            && self.shared.stopped.load(Ordering::Relaxed) == false
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
         self.shared.stopped.load(Ordering::Relaxed)
     }
 
@@ -263,7 +291,7 @@ impl Worker {
             watching: self.watching,
             capacity: crate::mac::capacity(&self.root),
         };
-        *self.shared.latest.lock().unwrap() = Some(snapshot);
+        *self.shared.latest.lock().unwrap() = Some(Arc::new(snapshot));
         self.ctx.request_repaint();
         self.last_send = Instant::now();
     }

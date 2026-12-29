@@ -22,6 +22,7 @@ macro_rules! localized {
 
 mod mac;
 mod map;
+mod mcp;
 mod scan;
 mod updates;
 
@@ -174,7 +175,11 @@ enum Action {
     Scan(PathBuf),
     Pick,
     Reveal(PathBuf),
-    Trash(PathBuf, u64, u64),
+    Remove {
+        path: PathBuf,
+        inode: u64,
+        permanent: bool,
+    },
 }
 
 #[derive(Default)]
@@ -247,7 +252,29 @@ impl Interaction {
                 )
                 .clicked()
             {
-                self.action = Some(Action::Trash(path.to_owned(), item.inode, item.bytes));
+                self.action = Some(Action::Remove {
+                    path: path.to_owned(),
+                    inode: item.inode,
+                    permanent: false,
+                });
+                ui.close_menu();
+            }
+            if ui
+                .button(
+                    RichText::new(localized!(
+                        "{}   Удалить навсегда…",
+                        "{}   Delete permanently…",
+                        icon::WARNING
+                    ))
+                    .color(Color32::from_rgb(255, 135, 131)),
+                )
+                .clicked()
+            {
+                self.action = Some(Action::Remove {
+                    path: path.to_owned(),
+                    inode: item.inode,
+                    permanent: true,
+                });
                 ui.close_menu();
             }
         });
@@ -270,8 +297,9 @@ enum Access {
 
 struct DiskMap {
     access: Access,
-    scan: Scan,
-    snapshot: Option<Snapshot>,
+    scan: Arc<Scan>,
+    mcp: mcp::Server,
+    snapshot: Option<Arc<Snapshot>>,
     path: PathBuf,
     history: Vec<PathBuf>,
     menu: bool,
@@ -281,11 +309,12 @@ struct DiskMap {
 
 impl DiskMap {
     fn new(ctx: &Context, root: PathBuf, access: Access) -> Self {
-        let scan = Scan::new(root.clone());
+        let scan = Arc::new(Scan::new(root.clone()));
         if access != Access::Request {
             scan.start(ctx);
         }
         Self {
+            mcp: mcp::Server::new(&scan, ctx),
             scan,
             access,
             snapshot: None,
@@ -295,6 +324,17 @@ impl DiskMap {
             jump: None,
             filter: String::new(),
         }
+    }
+
+    fn restart(&mut self, ctx: &Context, root: PathBuf) {
+        self.scan = Arc::new(Scan::new(root.clone()));
+        self.snapshot = None;
+        self.history.clear();
+        self.menu = false;
+        self.set_path(root, 0);
+        self.mcp.set_scan(&self.scan);
+        self.scan.start(ctx);
+        ctx.request_repaint();
     }
 
     fn set_path(&mut self, path: PathBuf, index: usize) {
@@ -310,16 +350,17 @@ impl DiskMap {
                 if mac::disk_access_limited() {
                     return Err(tr!("Защищённые папки по-прежнему недоступны. Если вы уже включили полный доступ для DiskMap, закройте приложение и откройте его снова.", "Protected folders are still inaccessible. If you already enabled Full Disk Access, quit and reopen DiskMap.").into());
                 }
-                *self = Self::new(ctx, self.scan.root.clone(), Access::Normal);
+                self.access = Access::Normal;
+                self.restart(ctx, self.scan.root.clone());
             }
-            Action::Scan(root) => *self = Self::new(ctx, root, self.access),
+            Action::Scan(root) => self.restart(ctx, root),
             Action::Pick => {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_title(tr!("Выберите папку или диск", "Choose a folder or volume"))
                     .pick_folder()
                 {
                     let root = path.canonicalize().map_err(|err| err.to_string())?;
-                    *self = Self::new(ctx, root, self.access);
+                    self.restart(ctx, root);
                 }
             }
             Action::Browse(path, index) => {
@@ -329,25 +370,23 @@ impl DiskMap {
                 self.set_path(path, index);
             }
             Action::Reveal(path) => mac::reveal(&path)?,
-            Action::Trash(path, inode, bytes) => {
-                let accept = tr!("В Корзину", "Move to Trash").to_owned();
-                let result = MessageDialog::new()
-                    .set_level(MessageLevel::Warning)
-                    .set_title(tr!("Переместить в Корзину?", "Move to Trash?"))
-                    .set_description(localized!(
-                        "{}\n\n{}\nМесто освободится после очистки Корзины.",
-                        "{}\n\n{}\nSpace will be reclaimed after you empty the Trash.",
-                        path.display(),
-                        size(bytes)
-                    ))
-                    .set_buttons(MessageButtons::OkCancelCustom(
-                        tr!("Отмена", "Cancel").into(),
-                        accept.clone(),
-                    ))
-                    .show();
-                if result == MessageDialogResult::Custom(accept) {
-                    mac::trash(&path, inode)?;
-                    self.scan.changed(&path);
+            Action::Remove {
+                path,
+                inode,
+                permanent,
+            } => {
+                if let Some(confirmed) = confirm_remove(&self.scan, &path, permanent, Some(inode))?
+                {
+                    let source = Arc::downgrade(&self.scan);
+                    std::thread::spawn(move || {
+                        if let Err(error) = remove_target(source, &path, confirmed, permanent) {
+                            MessageDialog::new()
+                                .set_level(MessageLevel::Error)
+                                .set_title("DiskMap")
+                                .set_description(error)
+                                .show();
+                        }
+                    });
                 }
             }
         }
@@ -355,7 +394,9 @@ impl DiskMap {
     }
 
     fn access_screen(&mut self, ctx: &Context, input: &mut Interaction) {
-        CentralPanel::default().show(ctx, |_| {});
+        CentralPanel::default().show(ctx, |ui| {
+            self.mcp.menu(ui);
+        });
         Area::new(Id::new("disk_access"))
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .movable(false)
@@ -442,6 +483,7 @@ impl DiskMap {
                     Action::Scan("/".into())
                 });
             }
+            self.mcp.menu(ui);
             if button(ui, icon::HOUSE, tr!("Домашняя папка", "Home folder"), true)
                 && let Some(home) = std::env::home_dir()
             {
@@ -517,7 +559,8 @@ impl DiskMap {
     fn status(&self, ui: &mut Ui, input: &mut Interaction) {
         let snapshot = self.snapshot.as_ref();
         let progress = snapshot.and_then(|s| s.scanning.as_deref());
-        let scanning = snapshot.is_none() || progress.is_some();
+        let interruption = self.scan.interruption();
+        let scanning = interruption.is_none() && (snapshot.is_none() || progress.is_some());
         let folder = snapshot.and_then(|s| s.tree.folder.as_ref());
         let skipped = folder.map_or(0, |f| f.skipped);
         let fraction = snapshot.and_then(|s| s.fraction);
@@ -539,7 +582,12 @@ impl DiskMap {
             ui.painter().rect_filled(fill, 2.0, ACCENT);
         }
         ui.horizontal_centered(|ui| {
-            if scanning {
+            if let Some(state) = interruption {
+                ui.label(if state == "paused" {tr!("Пауза","Paused")} else {tr!("Остановлено","Stopped")});
+                if state == "paused" && ui.button(tr!("Продолжить","Resume")).clicked() {
+                    self.scan.set_paused(false);
+                }
+            } else if scanning {
                 ui.add(Spinner::new().size(14.0).color(ACCENT));
                 ui.label(tr!("Сканирование", "Scanning"));
                 if let Some(fraction) = fraction {
@@ -620,15 +668,143 @@ impl DiskMap {
     }
 }
 
+fn checked_target(scan: &Scan, path: &Path, remove: bool) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+    let relative = path
+        .strip_prefix(&scan.root)
+        .map_err(|_| tr!("Путь вне области сканирования", "Outside current scan"))?;
+    if path.is_absolute() == false
+        || path
+            .to_string_lossy()
+            .chars()
+            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+    {
+        return Err(tr!("Недопустимый путь", "Invalid path").into());
+    }
+    if remove
+        && (relative.as_os_str().is_empty()
+            || std::env::home_dir().is_some_and(|home| home.starts_with(path))
+            || scan.interruption().is_some())
+    {
+        return Err(tr!(
+            "Нельзя удалить защищённый путь или удалять при остановленном сканировании",
+            "Cannot remove a protected path or use an inactive scan"
+        )
+        .into());
+    }
+    let snapshot = scan
+        .snapshot()
+        .ok_or(tr!("Карта ещё не готова", "No snapshot"))?;
+    let entry = snapshot.tree.find(relative).ok_or(tr!(
+        "Объект больше не отображается на карте",
+        "Item missing from map"
+    ))?;
+    let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+    if meta.is_symlink()
+        || (meta.is_file() == false && meta.is_dir() == false)
+        || meta.ino() != entry.inode
+        || meta.is_dir() != entry.folder.is_some()
+        || meta.dev() != scan.root.metadata().map_err(|e| e.to_string())?.dev()
+        || path.canonicalize().map_err(|e| e.to_string())?.as_os_str() != path.as_os_str()
+    {
+        return Err(tr!(
+            "Объект или путь изменился. Обновите карту.",
+            "Item changed or path is not canonical"
+        )
+        .into());
+    }
+    Ok((entry.inode, entry.bytes))
+}
+
+fn confirm_remove(
+    scan: &Scan,
+    path: &Path,
+    permanent: bool,
+    selected_inode: Option<u64>,
+) -> Result<Option<u64>, String> {
+    let (inode, bytes) = checked_target(scan, path, true)?;
+    if selected_inode.is_some_and(|selected| selected != inode) {
+        return Err(tr!(
+            "Объект изменился. Обновите карту.",
+            "Item changed. Refresh the map."
+        )
+        .into());
+    }
+    let title = if selected_inode.is_some() {
+        "DiskMap"
+    } else {
+        "DiskMap MCP"
+    };
+    let accept = if permanent {
+        tr!("Удалить навсегда", "Delete permanently")
+    } else {
+        tr!("В Корзину", "Move to Trash")
+    }
+    .to_owned();
+    let warning = if permanent {
+        tr!(
+            "Безвозвратное удаление вместе со всем содержимым, включая объекты вне карты. Отменить нельзя.",
+            "Permanently delete all contents, including unmapped items. This cannot be undone."
+        )
+    } else {
+        tr!(
+            "Переместить объект со всем содержимым в Корзину?",
+            "Move this item and all contents to the Trash?"
+        )
+    };
+    let result = MessageDialog::new()
+        .set_title(format!("{title} — {accept}"))
+        .set_level(MessageLevel::Warning)
+        .set_description(format!(
+            "{warning}\n\n{}\n{}",
+            path.display(),
+            crate::size(bytes)
+        ))
+        .set_buttons(MessageButtons::OkCancelCustom(
+            tr!("Отмена", "Cancel").into(),
+            accept.clone(),
+        ))
+        .show();
+    if result != MessageDialogResult::Custom(accept) {
+        return Ok(None);
+    }
+    Ok(Some(inode))
+}
+
+fn remove_target(
+    source: std::sync::Weak<Scan>,
+    path: &Path,
+    inode: u64,
+    permanent: bool,
+) -> Result<String, String> {
+    let scan = source
+        .upgrade()
+        .ok_or(tr!("Область сканирования изменилась", "Scan changed"))?;
+    if checked_target(&scan, path, true)?.0 != inode {
+        return Err(tr!("Объект изменился", "Item changed").into());
+    }
+    let result = mac::remove(path, inode, permanent);
+    scan.changed(path);
+    result.map(|_| {
+        if permanent {
+            "Deleted".into()
+        } else {
+            "Trashed".into()
+        }
+    })
+}
+
 impl eframe::App for DiskMap {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         updates::start();
+        self.handle_mcp(ctx);
         let mut input = Interaction::default();
         if self.access != Access::Normal
             && ctx.input(|state| state.events.contains(&Event::WindowFocused(true)))
             && mac::disk_access_limited() == false
         {
-            *self = Self::new(ctx, self.scan.root.clone(), Access::Normal);
+            self.access = Access::Normal;
+            self.restart(ctx, self.scan.root.clone());
         }
         if self.access == Access::Request {
             self.access_screen(ctx, &mut input);
@@ -636,7 +812,7 @@ impl eframe::App for DiskMap {
             return;
         }
         if self.menu == false
-            && let Some(snapshot) = self.scan.take()
+            && let Some(snapshot) = self.scan.snapshot()
         {
             self.snapshot = Some(snapshot);
         }
@@ -694,6 +870,14 @@ impl eframe::App for DiskMap {
                         capacity(ui, total, free);
                     }
                     map::show(ui, current, &self.path, &mut input);
+                } else if let Some(state) = self.scan.interruption() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(if state == "paused" {
+                            tr!("Пауза", "Paused")
+                        } else {
+                            tr!("Сканирование остановлено", "Scan stopped")
+                        })
+                    });
                 } else if self.snapshot.is_some() {
                     ui.painter().text(
                         ui.max_rect().center(),

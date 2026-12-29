@@ -10,8 +10,8 @@
     <key>CFBundleExecutable</key><string>DiskMap</string>
     <key>CFBundleIconFile</key><string>DiskMap.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0.0</string>
-    <key>CFBundleVersion</key><string>1.0.0</string>
+    <key>CFBundleShortVersionString</key><string>1.1.0</string>
+    <key>CFBundleVersion</key><string>1.1.0</string>
     <key>SUFeedURL</key><string>https://github.com/Sharkboy-j/DiskMap/releases/latest/download/appcast.xml</string>
     <key>SUEnableAutomaticChecks</key><true/>
     <key>SUAutomaticallyUpdate</key><true/>
@@ -25,5 +25,6 @@
     <key>NSDownloadsFolderUsageDescription</key><string>DiskMap measures file sizes in Downloads to build the disk map.</string>
     <key>NSRemovableVolumesUsageDescription</key><string>DiskMap measures file sizes on this removable volume to build the disk map.</string>
     <key>NSNetworkVolumesUsageDescription</key><string>DiskMap measures file sizes on this network volume to build the disk map.</string>
+    <key>NSAppleEventsUsageDescription</key><string>DiskMap asks Finder to move the selected item to Trash when access is denied.</string>
 </dict>
 </plist>

@@ -12,7 +12,7 @@ DiskMap shows which files and folders take up space on your Mac. Each rectangle 
 2. Launch DiskMap. For a more complete map, enable DiskMap in **System Settings → Privacy & Security → Full Disk Access**. You can also continue with limited access.
 3. For Russian or English, choose the app language in **System Settings → General → Language & Region → Applications**, then reopen DiskMap.
 
-DiskMap uses an ad hoc signature and is not notarized by Apple. macOS may block the first launch. Each release includes a Sigstore signature for the ZIP and appcast checksums.
+DiskMap uses a self-signed certificate and is not notarized by Apple. After upgrading from 1.0.0, you may need to grant Full Disk Access again. macOS may block the first launch. Each release includes a Sigstore signature for the ZIP and appcast checksums.
 
 ## Explore the map
 
@@ -20,7 +20,7 @@ DiskMap uses an ad hoc signature and is not notarized by Apple. macOS may block 
 | --- | --- |
 | Click a folder or its header | Zoom into the folder |
 | Click a file | Reveal it in Finder |
-| Right-click a tile or sidebar row | Reveal, copy the path or move to Trash after confirmation |
+| Right-click a tile or sidebar row | Show in Finder, copy the path, move to Trash or delete permanently. Both removal options require confirmation. |
 | Click a group marked “more” | Jump to its members in the sidebar |
 | ⌘O / ⌘R / Esc | Choose a folder or volume / rescan / go back |
 | Click the cloud icon | Check for updates now |
@@ -29,9 +29,27 @@ The map fills in as DiskMap scans. The bottom bar shows the current path, file c
 
 ![Inside the Projects folder with the Russian interface](screenshots/ru.png)
 
-Both screenshots use sample files. DiskMap counts allocated blocks and divides hard-linked files across their names. APFS clones, snapshots, protected folders and filesystem overhead can cause differences from the volume usage bar. The startup scan skips other volumes and symbolic links. Moving an item to Trash does not immediately free space.
+Both screenshots use sample files. DiskMap counts allocated blocks and divides hard-linked files across their names. APFS clones, snapshots, protected folders and filesystem overhead can cause differences from the volume usage bar. The startup scan skips other volumes and symbolic links. Moving an item to Trash does not immediately free space. If access is denied, DiskMap asks Finder to move the item to Trash. Permanent deletion may prompt for administrator credentials. macOS can still block protected items.
 
 Scan results stay in memory. Sparkle checks the latest public GitHub release daily and can install updates automatically when the app quits. It verifies the signed feed and downloaded ZIP. No file list is sent to GitHub. Install the first official release manually if you have an older build without Sparkle.
+
+## Local MCP server
+
+DiskMap starts an MCP server by default while the app is open. In a trusted desktop MCP client, select **Streamable HTTP**, enter `http://127.0.0.1:18473/mcp` and use **MCP → Copy token** for Bearer authentication. For a custom header, use `Authorization: Bearer <token>`. Clients that send a browser Origin header are rejected.
+
+- `disk_status` returns the scan root, progress, capacity and skipped entries.
+- `disk_list` lists a directory by size or inspects a file. Use `offset` to page through results.
+- `disk_largest` finds the largest files recursively.
+
+The last two tools accept an optional absolute `path` inside the current scan and a `limit` of 1–100 (default 25). Sizes are in bytes. An authorized client can see names and paths across the entire scan, including protected folders when access is granted. It cannot read file contents.
+
+- `disk_scan` accepts `{"action":"start","path":"/Users"}` to change the scan root. Omit the path to restart the current scan. Other actions take no path. Use `pause` and `resume` to suspend and continue, `stop` to freeze the last map, or `rescan` to rebuild it.
+- `disk_reveal` selects the item in Finder.
+- `disk_trash` moves the item to Trash. `disk_delete` permanently removes it, including all directory contents.
+
+The last three tools require an absolute `path` from the current map. Each removal requires confirmation in DiskMap. Removal is unavailable while paused or stopped and cannot target the scan root or your home directory.
+
+The MCP menu lets you rotate the token or disable the server across launches.
 
 ## Build locally
 
@@ -44,4 +62,4 @@ make app
 open build/DiskMap.app
 ```
 
-The first build downloads the pinned Sparkle distribution and checks its SHA-256. Local builds use an ad hoc signature. See [architecture notes](ARCHITECTURE.md) for scanner and updater details.
+The first build downloads the pinned Sparkle distribution and checks its SHA-256. Local builds use an ad hoc signature when the release identity is unavailable. See [architecture notes](ARCHITECTURE.md) for scanner and updater details.
