@@ -41,7 +41,7 @@ DiskMap starts an MCP server by default while the app is open. In a trusted desk
 - `disk_list` lists a directory by size or inspects a file. Use `offset` to page through results.
 - `disk_largest` finds the largest files recursively.
 
-The last two tools accept an optional absolute `path` inside the current scan and a `limit` of 1–100 (default 25). Sizes are in bytes. An authorized client can see names and paths across the entire scan, including protected folders when access is granted. It cannot read file contents.
+The last two tools accept an optional absolute `path` inside the current scan and a positive `limit` (default 25). Sizes are in bytes. An authorized client can see names and paths across the entire scan, including protected folders when access is granted. It cannot read file contents.
 
 - `disk_scan` accepts `{"action":"start","path":"/Users"}` to change the scan root. Omit the path to restart the current scan. Other actions take no path. Use `pause` and `resume` to suspend and continue, `stop` to freeze the last map, or `rescan` to rebuild it.
 - `disk_reveal` selects the item in Finder.
@@ -49,7 +49,7 @@ The last two tools accept an optional absolute `path` inside the current scan an
 
 The last three tools require an absolute `path` from the current map. Each removal requires confirmation in DiskMap. Removal is unavailable while paused or stopped and cannot target the scan root or your home directory.
 
-For multiple items call `disk_remove_batch` once with e.g. `{"paths":["/Users/me/Downloads/old.zip","/Users/me/Downloads/cache"],"mode":"trash"}`. Supply 1–100 distinct absolute mapped paths. Do not include both a directory and its descendants. The default is `trash`. Use `permanent` for irreversible removal.
+For multiple items call `disk_remove_batch` once with e.g. `{"paths":["/Users/me/Downloads/old.zip","/Users/me/Downloads/cache"],"mode":"trash"}`. Supply one or more distinct absolute mapped paths. There is no item count limit. Do not include both a directory and its descendants. The default is `trash`. Use `permanent` for irreversible removal.
 
 Uncheck items you want to keep and confirm once in DiskMap. Esc cancels the request. Each path in `results` has a status of `trashed`, `deleted`, `skipped` or `failed`. macOS may still request authorization. Cancelling authorization does not restore items already removed.
 

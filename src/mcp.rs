@@ -167,7 +167,7 @@ fn serve(
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .enforce_origin_validation()
-        .with_max_request_body_bytes(65536);
+        .with_max_request_body_bytes(usize::MAX);
     let tools = MapTools {
         ctx,
         tx,
@@ -212,7 +212,7 @@ struct Query {
         description = "Absolute path from the current disk map. Defaults to the scan root."
     )]
     path: Option<PathBuf>,
-    #[schemars(range(min = 1, max = 100))]
+    #[schemars(range(min = 1))]
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -229,8 +229,12 @@ impl ServerHandler for MapTools {
 #[tool_router]
 impl MapTools {
     async fn dispatch(&self, command: Command) -> Result<String, String> {
-        let (reply, rx) = oneshot::channel();
         let scan = self.source.lock().unwrap().clone();
+        self.dispatch_for(scan, command).await
+    }
+
+    async fn dispatch_for(&self, scan: Weak<Scan>, command: Command) -> Result<String, String> {
+        let (reply, rx) = oneshot::channel();
         self.tx
             .try_send(RequestAction {
                 command,
@@ -282,14 +286,21 @@ impl MapTools {
     }
 
     #[tool(
-        description = "Submit 1–100 absolute, non-overlapping mapped paths for one checkbox review in DiskMap. Prefer this over repeated disk_trash or disk_delete calls. Mode defaults to trash. Permanent deletion is irreversible. Wait for the user to confirm.",
+        description = "Submit one or more absolute, non-overlapping mapped paths for one checkbox review in DiskMap. Prefer this over repeated disk_trash or disk_delete calls. Mode defaults to trash. Permanent deletion is irreversible. Wait for the user to confirm.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn disk_remove_batch(
         &self,
         Parameters(query): Parameters<BatchRequest>,
     ) -> Result<String, String> {
-        self.dispatch(Command::Batch(query)).await
+        let scan = self.scan()?;
+        let source = Arc::downgrade(&scan);
+        let permanent = matches!(query.mode, RemovalMode::Permanent);
+        let rows = tokio::task::spawn_blocking(move || query.prepare(&scan))
+            .await
+            .map_err(|e| e.to_string())??;
+        self.dispatch_for(source, Command::Batch { rows, permanent })
+            .await
     }
 
     fn scan(&self) -> Result<Arc<Scan>, String> {
@@ -365,8 +376,8 @@ impl MapTools {
 
     fn resolve(&self, query: &Query) -> Result<(Snapshot, PathBuf, usize), String> {
         let limit = query.limit.unwrap_or(25);
-        if (1..=100).contains(&limit) == false {
-            return Err("Limit must be 1..100".into());
+        if limit == 0 {
+            return Err("Limit must be positive".into());
         }
         let scan = self.scan()?;
         let path = query.path.clone().unwrap_or_else(|| scan.root.clone());
@@ -438,10 +449,16 @@ struct ScanRequest {
 }
 
 enum Command {
-    Batch(BatchRequest),
+    Batch {
+        rows: Vec<RemovalRow>,
+        permanent: bool,
+    },
     Scan(ScanRequest),
     Reveal(PathBuf),
-    Remove { path: PathBuf, permanent: bool },
+    Remove {
+        path: PathBuf,
+        permanent: bool,
+    },
 }
 
 struct RequestAction {
@@ -472,22 +489,19 @@ impl crate::DiskMap {
             Err("Scan changed".into())
         } else {
             match request.command {
-                Command::Batch(query) => match query.prepare(&self.scan) {
-                    Err(error) => Err(error),
-                    Ok(rows) => {
-                        self.mcp.review = Some(BatchReview {
-                            rows,
-                            permanent: matches!(query.mode, RemovalMode::Permanent),
-                            scan: request.scan,
-                            reply: request.reply,
-                        });
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                            egui::UserAttentionType::Informational,
-                        ));
-                        return;
-                    }
-                },
+                Command::Batch { rows, permanent } => {
+                    self.mcp.review = Some(BatchReview {
+                        rows,
+                        permanent,
+                        scan: request.scan,
+                        reply: request.reply,
+                    });
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Informational,
+                    ));
+                    return;
+                }
                 Command::Scan(query) => self.control_scan(ctx, query),
                 Command::Reveal(path) => checked_target(&self.scan, &path, false)
                     .and_then(|_| crate::mac::reveal(&path))
@@ -552,7 +566,7 @@ enum RemovalMode {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct BatchRequest {
-    #[schemars(length(min = 1, max = 100))]
+    #[schemars(length(min = 1))]
     paths: Vec<PathBuf>,
     #[serde(default)]
     mode: RemovalMode,
@@ -566,23 +580,25 @@ struct RemovalRow {
 }
 
 impl BatchRequest {
-    fn prepare(&self, scan: &Scan) -> Result<Vec<RemovalRow>, String> {
-        if (1..=100).contains(&self.paths.len()) == false {
-            return Err("Expected 1–100 paths".into());
+    fn prepare(self, scan: &Scan) -> Result<Vec<RemovalRow>, String> {
+        if self.paths.is_empty() {
+            return Err("Expected at least one path".into());
         }
-        let mut rows: Vec<RemovalRow> = Vec::new();
-        for path in &self.paths {
-            // Снятая галочка не защитит файл, если удаляется его родитель.
-            if rows
-                .iter()
-                .any(|row| path.starts_with(&row.path) || row.path.starts_with(path))
-            {
-                return Err(format!("Duplicate or nested path: {}", path.display()));
+        // В отсортированном наборе первый потомок идёт сразу после родителя.
+        let mut ordered: Vec<_> = self.paths.iter().collect();
+        ordered.sort_unstable();
+        for pair in ordered.windows(2) {
+            if pair[1].starts_with(pair[0]) {
+                return Err(format!("Duplicate or nested path: {}", pair[1].display()));
             }
-            let (inode, bytes) = checked_target(scan, path, true)
+        }
+        drop(ordered);
+        let mut rows = Vec::with_capacity(self.paths.len());
+        for path in self.paths {
+            let (inode, bytes) = checked_target(scan, &path, true)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             rows.push(RemovalRow {
-                path: path.clone(),
+                path,
                 inode,
                 bytes,
                 selected: true,
@@ -657,24 +673,25 @@ impl BatchReview {
             }
         });
         ui.separator();
-        ScrollArea::vertical()
+        let row_height = ui.spacing().interact_size.y.max(24.);
+        ScrollArea::both()
             .auto_shrink([false, false])
             .max_height((ui.available_height() - 48.).max(100.))
-            .show(ui, |ui| {
-                for row in &mut self.rows {
-                    ui.horizontal_top(|ui| {
+            .show_rows(ui, row_height, self.rows.len(), |ui, range| {
+                for row in &mut self.rows[range] {
+                    ui.horizontal(|ui| {
+                        ui.set_height(row_height);
                         ui.checkbox(&mut row.selected, "");
-                        ui.allocate_ui(egui::vec2(95., 20.), |ui| {
+                        ui.allocate_ui(egui::vec2(95., row_height), |ui| {
                             ui.colored_label(crate::ACCENT, crate::size(row.bytes));
                         });
                         let label = egui::Label::new(row.path.to_string_lossy())
-                            .wrap()
+                            .extend()
                             .sense(egui::Sense::click());
                         if ui.add(label).clicked() {
                             row.selected = row.selected == false;
                         }
                     });
-                    ui.separator();
                 }
             });
         let selected = self.rows.iter().filter(|row| row.selected);

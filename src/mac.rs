@@ -115,12 +115,35 @@ pub fn remove_many(items: &[(&Path, u64)], permanent: bool) -> Vec<Result<(), St
             Err(error) => results.push(Err(error)),
         }
     }
-    if pending.is_empty() == false {
-        let authorization = authorize_removal(&pending, permanent);
-        for (index, path, _) in pending {
+    // Ограничение macOS относится к байтам аргументов процесса, а не к числу объектов.
+    // Учитываем экранирование кавычек и команды проверки для каждого пути.
+    let mut remaining = pending.as_slice();
+    while remaining.is_empty() == false {
+        let mut bytes = 0;
+        let count = remaining
+            .iter()
+            .take_while(|(_, path, _)| {
+                bytes += 512 + 5 * path.as_os_str().len();
+                bytes <= 128 * 1024
+            })
+            .count()
+            .max(1);
+        let (group, rest) = remaining.split_at(count);
+        let authorization = authorize_removal(group, permanent);
+        for &(index, path, _) in group {
             results[index] = verify_removed(path)
                 .map_err(|error| authorization.as_ref().err().cloned().unwrap_or(error));
         }
+        if let Err(error) = authorization {
+            for &(index, _, _) in rest {
+                results[index] = Err(format!(
+                    "{}: {error}",
+                    tr!("Операция прервана", "Operation interrupted")
+                ));
+            }
+            break;
+        }
+        remaining = rest;
     }
     results
 }
