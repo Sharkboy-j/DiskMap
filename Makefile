@@ -26,8 +26,8 @@ app: DiskMap.png sparkle
 		plutil -replace CFBundleVersion -string "$$RELEASE_VERSION" $(CONTENTS)/Info.plist; \
 	fi
 	bash scripts/sign.sh
-	lipo -verify_arch arm64 $(CONTENTS)/MacOS/DiskMap
-	lipo -verify_arch arm64 $(CONTENTS)/Frameworks/Sparkle.framework/Sparkle
+	lipo $(CONTENTS)/MacOS/DiskMap -verify_arch arm64
+	lipo $(CONTENTS)/Frameworks/Sparkle.framework/Sparkle -verify_arch arm64
 
 sparkle:
 	bash scripts/sparkle.sh
