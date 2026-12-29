@@ -1,0 +1,7 @@
+/build/
+/target/
+.DS_Store
+*.p12
+*.p8
+*.key
+.env

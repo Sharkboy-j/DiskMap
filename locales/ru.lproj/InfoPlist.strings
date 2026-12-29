@@ -1,0 +1,5 @@
+"NSDesktopFolderUsageDescription" = "DiskMap считает размеры файлов на рабочем столе для карты диска.";
+"NSDocumentsFolderUsageDescription" = "DiskMap считает размеры файлов в Документах для карты диска.";
+"NSDownloadsFolderUsageDescription" = "DiskMap считает размеры файлов в Загрузках для карты диска.";
+"NSRemovableVolumesUsageDescription" = "DiskMap считает размеры файлов на выбранном диске.";
+"NSNetworkVolumesUsageDescription" = "DiskMap считает размеры файлов в выбранной сетевой папке.";

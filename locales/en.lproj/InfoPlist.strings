@@ -1,0 +1,5 @@
+"NSDesktopFolderUsageDescription" = "DiskMap measures file sizes on your Desktop to build the disk map.";
+"NSDocumentsFolderUsageDescription" = "DiskMap measures file sizes in Documents to build the disk map.";
+"NSDownloadsFolderUsageDescription" = "DiskMap measures file sizes in Downloads to build the disk map.";
+"NSRemovableVolumesUsageDescription" = "DiskMap measures file sizes on this removable volume to build the disk map.";
+"NSNetworkVolumesUsageDescription" = "DiskMap measures file sizes on this network volume to build the disk map.";

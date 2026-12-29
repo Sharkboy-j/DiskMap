@@ -1,0 +1,102 @@
+name: DiskMap
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.deleted == false
+    outputs:
+      packages: ${{ steps.packages.outputs.artifact-id }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release tag and main ancestry
+        if: github.ref_type == 'tag'
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - run: rustup default stable && rustup component add clippy rustfmt
+      - run: make lint
+      - name: Build DiskMap
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            export RELEASE_VERSION="${GITHUB_REF_NAME#v}"
+            echo "RELEASE_VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
+          fi
+          make app
+      - name: Sign ZIP and appcast with Sparkle
+        if: github.ref_type == 'tag'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: bash scripts/release.sh
+      - id: packages
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: diskmap
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            build/DiskMap-*.zip
+            build/appcast.xml
+            build/SHA256SUMS
+
+  sign:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    outputs:
+      signature: ${{ steps.signature.outputs.artifact-id }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build.outputs.packages }}
+          merge-multiple: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: Sign and verify the checksum manifest
+        run: |
+          sha256sum "DiskMap-${GITHUB_REF_NAME#v}-arm64.zip" appcast.xml | diff -u SHA256SUMS -
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/Sharkboy-j/DiskMap/.github/workflows/release.yml@refs/tags/$GITHUB_REF_NAME" \
+            SHA256SUMS
+      - id: signature
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: diskmap-signature
+          retention-days: 1
+          path: SHA256SUMS.sigstore.json
+          if-no-files-found: error
+
+  release:
+    needs: [build, sign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: diskmap-release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build.outputs.packages }},${{ needs.sign.outputs.signature }}
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "DiskMap ${GITHUB_REF_NAME#v}" DiskMap-*.zip appcast.xml SHA256SUMS SHA256SUMS.sigstore.json

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
+    <key>CFBundleIdentifier</key><string>local.diskmap.app</string>
+    <key>CFBundleName</key><string>DiskMap</string>
+    <key>CFBundleDisplayName</key><string>DiskMap</string>
+    <key>CFBundleExecutable</key><string>DiskMap</string>
+    <key>CFBundleIconFile</key><string>DiskMap.icns</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>CFBundleVersion</key><string>1.0.0</string>
+    <key>SUFeedURL</key><string>https://github.com/Sharkboy-j/DiskMap/releases/latest/download/appcast.xml</string>
+    <key>SUEnableAutomaticChecks</key><true/>
+    <key>SUAutomaticallyUpdate</key><true/>
+    <key>SUScheduledCheckInterval</key><integer>86400</integer>
+    <key>SUVerifyUpdateBeforeExtraction</key><true/>
+    <key>SURequireSignedFeed</key><true/>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSDesktopFolderUsageDescription</key><string>DiskMap measures file sizes on your Desktop to build the disk map.</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>DiskMap measures file sizes in Documents to build the disk map.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>DiskMap measures file sizes in Downloads to build the disk map.</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>DiskMap measures file sizes on this removable volume to build the disk map.</string>
+    <key>NSNetworkVolumesUsageDescription</key><string>DiskMap measures file sizes on this network volume to build the disk map.</string>
+</dict>
+</plist>
