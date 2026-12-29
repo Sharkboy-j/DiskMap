@@ -783,7 +783,7 @@ fn remove_target(
     if checked_target(&scan, path, true)?.0 != inode {
         return Err(tr!("Объект изменился", "Item changed").into());
     }
-    let result = mac::remove(path, inode, permanent);
+    let result = mac::remove_many(&[(path, inode)], permanent).remove(0);
     scan.changed(path);
     result.map(|_| {
         if permanent {
@@ -798,6 +798,9 @@ impl eframe::App for DiskMap {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         updates::start();
         self.handle_mcp(ctx);
+        if self.review_batch(ctx) {
+            return;
+        }
         let mut input = Interaction::default();
         if self.access != Access::Normal
             && ctx.input(|state| state.events.contains(&Event::WindowFocused(true)))

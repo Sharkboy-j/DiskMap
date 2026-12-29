@@ -101,22 +101,70 @@ pub fn reveal(path: &Path) -> Result<(), String> {
     }
 }
 
-pub fn remove(path: &Path, inode: u64, permanent: bool) -> Result<(), String> {
+pub fn remove_many(items: &[(&Path, u64)], permanent: bool) -> Vec<Result<(), String>> {
+    let mut pending = Vec::new();
+    let mut results = Vec::with_capacity(items.len());
+    for (index, &(path, inode)) in items.iter().enumerate() {
+        let result = try_remove(path, inode, permanent);
+        match result {
+            Ok(Some(meta)) => {
+                pending.push((index, path, meta));
+                results.push(Ok(()));
+            }
+            Ok(None) => results.push(verify_removed(path)),
+            Err(error) => results.push(Err(error)),
+        }
+    }
+    if pending.is_empty() == false {
+        let authorization = authorize_removal(&pending, permanent);
+        for (index, path, _) in pending {
+            results[index] = verify_removed(path)
+                .map_err(|error| authorization.as_ref().err().cloned().unwrap_or(error));
+        }
+    }
+    results
+}
+
+// При отказе в доступе откладываем объект до общего запроса авторизации.
+fn try_remove(
+    path: &Path,
+    inode: u64,
+    permanent: bool,
+) -> Result<Option<std::fs::Metadata>, String> {
     let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
-    if meta.ino() != inode || meta.is_symlink() || path.parent().is_none() {
+    if meta.ino() != inode
+        || meta.is_symlink()
+        || path.parent().is_none()
+        || path.canonicalize().map_err(|e| e.to_string())?.as_os_str() != path.as_os_str()
+    {
         return Err(tr!("Объект изменился", "Item changed").into());
     }
-    let result = if permanent {
-        match delete_permanently(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                authorize_removal(path, &meta, true)
+    if permanent {
+        return match delete_permanently(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(Some(meta)),
+            other => other.map(|_| None).map_err(|e| e.to_string()),
+        };
+    }
+    let url = NSURL::from_path(path, meta.is_dir(), None)
+        .ok_or(tr!("Недопустимый путь", "Invalid path"))?;
+    match NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None) {
+        Ok(()) => Ok(None),
+        Err(err) => {
+            let denied = match err.domain().to_string().as_str() {
+                "NSCocoaErrorDomain" => matches!(err.code(), 257 | 513),
+                "NSPOSIXErrorDomain" => matches!(err.code() as i32, libc::EPERM | libc::EACCES),
+                _ => false,
+            };
+            if denied {
+                Ok(Some(meta))
+            } else {
+                Err(err.localizedDescription().to_string())
             }
-            other => other.map_err(|e| e.to_string()),
         }
-    } else {
-        trash(path, &meta)
-    };
-    result?;
+    }
+}
+
+fn verify_removed(path: &Path) -> Result<(), String> {
     match path.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
@@ -125,26 +173,6 @@ pub fn remove(path: &Path, inode: u64, permanent: bool) -> Result<(), String> {
             "The original path still exists."
         )
         .into()),
-    }
-}
-
-fn trash(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
-    let url = NSURL::from_path(path, meta.is_dir(), None)
-        .ok_or(tr!("Недопустимый путь", "Invalid path"))?;
-    match NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let denied = match err.domain().to_string().as_str() {
-                "NSCocoaErrorDomain" => matches!(err.code(), 257 | 513),
-                "NSPOSIXErrorDomain" => matches!(err.code() as i32, libc::EPERM | libc::EACCES),
-                _ => false,
-            };
-            if denied {
-                authorize_removal(path, meta, false)
-            } else {
-                Err(err.localizedDescription().to_string())
-            }
-        }
     }
 }
 
@@ -167,44 +195,74 @@ fn delete_permanently(path: &Path) -> std::io::Result<()> {
 
 // Имя передаётся отдельно от программы. После авторизации повторно проверяем
 // каталог и объект относительно открытого рабочего каталога.
-fn authorize_removal(path: &Path, meta: &std::fs::Metadata, permanent: bool) -> Result<(), String> {
-    let invalid = tr!("Недопустимый путь", "Invalid path");
-    let parent = path.parent().ok_or(invalid)?;
-    let name = path.file_name().and_then(|n| n.to_str()).ok_or(invalid)?;
-    let directory = parent.metadata().map_err(|e| e.to_string())?;
-    let identity = |m: &std::fs::Metadata| format!("{}:{}", m.dev() as i32, m.ino());
+fn authorize_removal(
+    items: &[(usize, &Path, std::fs::Metadata)],
+    permanent: bool,
+) -> Result<(), String> {
     let script = r#"on run argv
-    set folderPath to item 1 of argv
-    set leafPath to "./" & (item 2 of argv)
-    set checkCommand to "cd -P " & quoted form of folderPath & " && test \"$(/usr/bin/stat -f '%d:%i' .)\" = " & quoted form of (item 3 of argv) & " && test \"$(/usr/bin/stat -f '%d:%i' " & quoted form of leafPath & ")\" = " & quoted form of (item 4 of argv)
-    if (item 5 of argv) is "permanent" then
-        do shell script (checkCommand & " && exec /bin/rm -rx " & quoted form of leafPath) with prompt (item 6 of argv) with administrator privileges
-    else
-        do shell script checkCommand
-        set targetItem to POSIX file (item 7 of argv) as alias
-        tell application "Finder" to delete targetItem
+    set permanentMode to (item 1 of argv) is "permanent"
+    set commands to ""
+    set finderItems to {}
+    repeat with i from 3 to (count of argv) by 4
+        set folderPath to item i of argv
+        set leafName to item (i + 1) of argv
+        set leafPath to "./" & leafName
+        set checkCommand to "cd -P " & quoted form of folderPath & " && test \"$(/usr/bin/stat -f '%d:%i' .)\" = " & quoted form of (item (i + 2) of argv) & " && test \"$(/usr/bin/stat -f '%d:%i' " & quoted form of leafPath & ")\" = " & quoted form of (item (i + 3) of argv)
+        if permanentMode then
+            set commands to commands & "(" & checkCommand & " && exec /bin/rm -rx " & quoted form of leafPath & ") || failed=1" & linefeed
+        else
+            try
+                do shell script checkCommand
+                set targetPath to folderPath & "/" & leafName
+                set end of finderItems to (POSIX file targetPath as alias)
+            end try
+        end if
+    end repeat
+    if permanentMode then
+        do shell script ("failed=0" & linefeed & commands & "exit $failed") with prompt (item 2 of argv) with administrator privileges
+    else if (count of finderItems) > 0 then
+        tell application "Finder" to delete finderItems
     end if
 end run"#;
-    let prompt = localized!(
-        "DiskMap: удалить навсегда {}",
-        "DiskMap: permanently delete {}",
-        path.display()
-    );
-    let output = Command::new("/usr/bin/osascript")
+    let prompt = if items.len() == 1 {
+        localized!(
+            "DiskMap: удалить навсегда {}",
+            "DiskMap: permanently delete {}",
+            items[0].1.display()
+        )
+    } else {
+        localized!(
+            "DiskMap: удалить навсегда выбранные объекты ({})",
+            "DiskMap: permanently delete selected items ({})",
+            items.len()
+        )
+    };
+    let mut command = Command::new("/usr/bin/osascript");
+    command
         .arg("-e")
         .arg(script)
-        .arg(parent)
-        .arg(name)
-        .arg(identity(&directory))
-        .arg(identity(meta))
         .arg(if permanent { "permanent" } else { "trash" })
-        .arg(prompt)
-        .arg(path)
-        .output()
-        .map_err(|e| e.to_string())?;
+        .arg(prompt);
+    let invalid = tr!("Недопустимый путь", "Invalid path");
+    let identity = |m: &std::fs::Metadata| format!("{}:{}", m.dev() as i32, m.ino());
+    for (_, path, meta) in items {
+        let parent = path.parent().ok_or(invalid)?;
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or(invalid)?;
+        let directory = parent.metadata().map_err(|e| e.to_string())?;
+        command
+            .arg(parent)
+            .arg(name)
+            .arg(identity(&directory))
+            .arg(identity(meta));
+    }
+    let output = command.output().map_err(|e| e.to_string())?;
     if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        Err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .chars()
+            .take(500)
+            .collect())
     }
 }

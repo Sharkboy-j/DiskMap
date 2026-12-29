@@ -33,6 +33,7 @@ const ADDRESS: &str = "127.0.0.1:18473";
 type Source = Arc<Mutex<Weak<Scan>>>;
 
 pub struct Server {
+    review: Option<BatchReview>,
     ctx: egui::Context,
     requests: Option<mpsc::Receiver<RequestAction>>,
     source: Source,
@@ -45,6 +46,7 @@ impl Server {
     pub fn new(scan: &Arc<Scan>, ctx: &egui::Context) -> Self {
         let defaults = NSUserDefaults::standardUserDefaults();
         let mut server = Self {
+            review: None,
             ctx: ctx.clone(),
             requests: None,
             source: Arc::new(Mutex::new(Arc::downgrade(scan))),
@@ -279,6 +281,17 @@ impl MapTools {
         .await
     }
 
+    #[tool(
+        description = "Submit 1–100 absolute, non-overlapping mapped paths for one checkbox review in DiskMap. Prefer this over repeated disk_trash or disk_delete calls. Mode defaults to trash. Permanent deletion is irreversible. Wait for the user to confirm.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    async fn disk_remove_batch(
+        &self,
+        Parameters(query): Parameters<BatchRequest>,
+    ) -> Result<String, String> {
+        self.dispatch(Command::Batch(query)).await
+    }
+
     fn scan(&self) -> Result<Arc<Scan>, String> {
         self.source
             .lock()
@@ -425,6 +438,7 @@ struct ScanRequest {
 }
 
 enum Command {
+    Batch(BatchRequest),
     Scan(ScanRequest),
     Reveal(PathBuf),
     Remove { path: PathBuf, permanent: bool },
@@ -450,12 +464,30 @@ impl crate::DiskMap {
         if request.reply.is_closed() {
             return;
         }
-        let result = if self.access == crate::Access::Request {
+        let result = if self.mcp.review.is_some() {
+            Err("A removal request is awaiting review".into())
+        } else if self.access == crate::Access::Request {
             Err("Complete the access prompt in DiskMap first".into())
         } else if request.scan.ptr_eq(&Arc::downgrade(&self.scan)) == false {
             Err("Scan changed".into())
         } else {
             match request.command {
+                Command::Batch(query) => match query.prepare(&self.scan) {
+                    Err(error) => Err(error),
+                    Ok(rows) => {
+                        self.mcp.review = Some(BatchReview {
+                            rows,
+                            permanent: matches!(query.mode, RemovalMode::Permanent),
+                            scan: request.scan,
+                            reply: request.reply,
+                        });
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                        return;
+                    }
+                },
                 Command::Scan(query) => self.control_scan(ctx, query),
                 Command::Reveal(path) => checked_target(&self.scan, &path, false)
                     .and_then(|_| crate::mac::reveal(&path))
@@ -506,5 +538,236 @@ impl crate::DiskMap {
             json!({"root":self.scan.root,"state":self.scan.interruption().unwrap_or("running")})
                 .to_string(),
         )
+    }
+}
+
+#[derive(Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum RemovalMode {
+    #[default]
+    Trash,
+    Permanent,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BatchRequest {
+    #[schemars(length(min = 1, max = 100))]
+    paths: Vec<PathBuf>,
+    #[serde(default)]
+    mode: RemovalMode,
+}
+
+struct RemovalRow {
+    path: PathBuf,
+    inode: u64,
+    bytes: u64,
+    selected: bool,
+}
+
+impl BatchRequest {
+    fn prepare(&self, scan: &Scan) -> Result<Vec<RemovalRow>, String> {
+        if (1..=100).contains(&self.paths.len()) == false {
+            return Err("Expected 1–100 paths".into());
+        }
+        let mut rows: Vec<RemovalRow> = Vec::new();
+        for path in &self.paths {
+            // Снятая галочка не защитит файл, если удаляется его родитель.
+            if rows
+                .iter()
+                .any(|row| path.starts_with(&row.path) || row.path.starts_with(path))
+            {
+                return Err(format!("Duplicate or nested path: {}", path.display()));
+            }
+            let (inode, bytes) = checked_target(scan, path, true)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            rows.push(RemovalRow {
+                path: path.clone(),
+                inode,
+                bytes,
+                selected: true,
+            });
+        }
+        Ok(rows)
+    }
+}
+
+struct BatchReview {
+    rows: Vec<RemovalRow>,
+    permanent: bool,
+    scan: Weak<Scan>,
+    reply: oneshot::Sender<Result<String, String>>,
+}
+
+impl BatchReview {
+    fn show(&mut self, ctx: &egui::Context) -> Option<bool> {
+        use egui::{Align2, Window};
+        let mut decision = None;
+        let mut open = true;
+
+        let action = if self.permanent {
+            tr!("Удалить навсегда", "Delete permanently")
+        } else {
+            tr!("В Корзину", "Move to Trash")
+        };
+        Window::new(format!("DiskMap MCP · {action}"))
+            .id(egui::Id::new("batch_review"))
+            .anchor(Align2::CENTER_CENTER, [0., 0.])
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size([
+                ctx.screen_rect().width().clamp(480., 800.) - 48.,
+                ctx.screen_rect().height().min(660.) - 72.,
+            ])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                decision = self.contents(ui, action);
+            });
+        if open == false || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return Some(false);
+        }
+        decision
+    }
+
+    fn contents(&mut self, ui: &mut egui::Ui, action: &str) -> Option<bool> {
+        use egui::{Color32, RichText, ScrollArea};
+        let warning = Color32::from_rgb(255, 135, 131);
+        if self.permanent {
+            ui.colored_label(warning,tr!(
+                "Удаление без Корзины. Выбранные папки будут удалены со всем содержимым. Отменить нельзя.",
+                "Bypass Trash and permanently delete selected folders and all contents. This cannot be undone."
+            ));
+        } else {
+            ui.label(tr!(
+                "Выбранные папки будут перемещены в Корзину со всем содержимым.",
+                "Selected folders will move to Trash with all their contents."
+            ));
+        }
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            for (label, selected) in [
+                (tr!("Выбрать все", "Select all"), true),
+                (tr!("Снять все", "Clear all"), false),
+            ] {
+                if ui.button(label).clicked() {
+                    for row in &mut self.rows {
+                        row.selected = selected;
+                    }
+                }
+            }
+        });
+        ui.separator();
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height((ui.available_height() - 48.).max(100.))
+            .show(ui, |ui| {
+                for row in &mut self.rows {
+                    ui.horizontal_top(|ui| {
+                        ui.checkbox(&mut row.selected, "");
+                        ui.allocate_ui(egui::vec2(95., 20.), |ui| {
+                            ui.colored_label(crate::ACCENT, crate::size(row.bytes));
+                        });
+                        let label = egui::Label::new(row.path.to_string_lossy())
+                            .wrap()
+                            .sense(egui::Sense::click());
+                        if ui.add(label).clicked() {
+                            row.selected = row.selected == false;
+                        }
+                    });
+                    ui.separator();
+                }
+            });
+        let selected = self.rows.iter().filter(|row| row.selected);
+        let count = selected.clone().count();
+        let bytes = selected.fold(0u64, |sum, row| sum.saturating_add(row.bytes));
+        let mut decision = None;
+        ui.horizontal(|ui| {
+            ui.strong(localized!(
+                "Выбрано {} из {} · {}",
+                "Selected {} of {} · {}",
+                count,
+                self.rows.len(),
+                crate::size(bytes)
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = RichText::new(action).strong().color(if self.permanent {
+                    warning
+                } else {
+                    crate::ACCENT
+                });
+                if ui
+                    .add_enabled(count > 0, egui::Button::new(label))
+                    .clicked()
+                {
+                    decision = Some(true);
+                }
+                if ui.button(tr!("Отмена", "Cancel")).clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+        decision
+    }
+
+    fn execute(self) {
+        let Some(scan) = self.scan.upgrade() else {
+            let _ = self.reply.send(Err("Scan changed".into()));
+            return;
+        };
+        let mut targets = Vec::new();
+        let mut results = Vec::new();
+        for row in &self.rows {
+            if row.selected == false {
+                results.push(json!({"path":row.path,"status":"skipped"}));
+                continue;
+            }
+            let current = checked_target(&scan, &row.path, true);
+            if matches!(current,Ok((inode,_)) if inode==row.inode) {
+                targets.push((row.path.as_path(), row.inode));
+            } else {
+                let error = current.err().unwrap_or_else(|| "Item changed".into());
+                results.push(json!({"path":row.path,"status":"failed","error":error}));
+            }
+        }
+        if self.reply.is_closed() {
+            return;
+        }
+        let outcomes = crate::mac::remove_many(&targets, self.permanent);
+        for ((path, _), outcome) in targets.into_iter().zip(outcomes) {
+            scan.changed(path);
+            results.push(match outcome {
+                Ok(()) => {
+                    json!({"path":path,"status":if self.permanent {"deleted"}else{"trashed"}})
+                }
+                Err(error) => json!({"path":path,"status":"failed","error":error}),
+            });
+        }
+        let _ = self.reply.send(Ok(json!({"results":results}).to_string()));
+    }
+}
+
+impl crate::DiskMap {
+    pub(super) fn review_batch(&mut self, ctx: &egui::Context) -> bool {
+        let Some(mut review) = self.mcp.review.take() else {
+            return false;
+        };
+        if review.reply.is_closed() {
+            return false;
+        }
+        if review.scan.ptr_eq(&Arc::downgrade(&self.scan)) == false {
+            let _ = review.reply.send(Err("Scan changed".into()));
+            return false;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        match review.show(ctx) {
+            None => self.mcp.review = Some(review),
+            Some(false) => {
+                let _ = review.reply.send(Err("Cancelled".into()));
+            }
+            Some(true) => {
+                std::thread::spawn(move || review.execute());
+            }
+        }
+        true
     }
 }

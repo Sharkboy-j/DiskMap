@@ -49,6 +49,10 @@ The last two tools accept an optional absolute `path` inside the current scan an
 
 The last three tools require an absolute `path` from the current map. Each removal requires confirmation in DiskMap. Removal is unavailable while paused or stopped and cannot target the scan root or your home directory.
 
+For multiple items call `disk_remove_batch` once with e.g. `{"paths":["/Users/me/Downloads/old.zip","/Users/me/Downloads/cache"],"mode":"trash"}`. Supply 1–100 distinct absolute mapped paths. Do not include both a directory and its descendants. The default is `trash`. Use `permanent` for irreversible removal.
+
+Uncheck items you want to keep and confirm once in DiskMap. Esc cancels the request. Each path in `results` has a status of `trashed`, `deleted`, `skipped` or `failed`. macOS may still request authorization. Cancelling authorization does not restore items already removed.
+
 The MCP menu lets you rotate the token or disable the server across launches.
 
 ## Build locally
