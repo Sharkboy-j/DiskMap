@@ -39,8 +39,10 @@ jobs:
           fi
           make app
       - name: Sign app with the DiskMap release certificate
+        timeout-minutes: 2
         if: github.ref_type == 'tag'
         env:
+          SIGNING_RUNNER: ${{ runner.environment }}
           DISKMAP_SIGNING_P12: ${{ secrets.DISKMAP_SIGNING_P12 }}
           DISKMAP_SIGNING_PASSWORD: ${{ secrets.DISKMAP_SIGNING_PASSWORD }}
         run: bash scripts/sign.sh release

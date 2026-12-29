@@ -10,11 +10,8 @@ sign=(codesign --force --sign -)
 if [[ "${1:-}" == release || ( "${GITHUB_ACTIONS:-}" != true && -f "$local_p12" ) ]]; then
     work=$(mktemp -d)
     keychain="$work/signing.keychain-db"
-    trusted=false
     cleanup() {
-        if [[ "$trusted" == true ]]; then
-            sudo -n security remove-trusted-cert -d "$work/signing.cer" || true
-        fi
+        echo "Removing temporary signing keychain"
         security delete-keychain "$keychain" >/dev/null 2>&1 || true
         rm -rf "$work"
     }
@@ -39,11 +36,12 @@ if [[ "${1:-}" == release || ( "${GITHUB_ACTIONS:-}" != true && -f "$local_p12" 
     security set-key-partition-list -S apple-tool:,apple:,codesign: -t private -k "$unlock" "$keychain" >/dev/null
     unset password unlock
     if [[ "${1:-}" == release && "${GITHUB_ACTIONS:-}" == true ]]; then
-        # Доверие только для подписи кода на одноразовом раннере.
+        # В системной связке одноразового раннера остаётся только открытый
+        # сертификат до уничтожения ВМ. Снятие доверия требует диалога macOS.
+        [[ "$SIGNING_RUNNER" == github-hosted ]]
         security find-certificate -c "DiskMap Release Signing" -p "$keychain" | openssl x509 -outform DER > "$work/signing.cer"
         [[ "$(shasum "$work/signing.cer" | cut -d ' ' -f1 | tr a-f A-F)" == "$identity" ]]
         sudo -n security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$work/signing.cer"
-        trusted=true
         security find-identity -v -p codesigning "$keychain" | grep -F "$identity"
         sign=(codesign --force --timestamp=none --sign "$identity")
     else
