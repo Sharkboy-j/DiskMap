@@ -38,6 +38,7 @@ Scan results stay in memory. Sparkle checks the latest public GitHub release dai
 Install Xcode Command Line Tools and stable Rust with Cargo, rustfmt and Clippy.
 
 ```sh
+rustup target add aarch64-apple-darwin
 make lint
 make app
 open build/DiskMap.app

@@ -14,7 +14,7 @@ jobs:
     if: github.event.deleted == false
     outputs:
       packages: ${{ steps.packages.outputs.artifact-id }}
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -25,9 +25,13 @@ jobs:
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
-      - run: rustup default stable && rustup component add clippy rustfmt
+      - name: Set up Rust for Apple Silicon
+        run: |
+          rustup default stable
+          rustup component add clippy rustfmt
+          rustup target add aarch64-apple-darwin
       - run: make lint
-      - name: Build DiskMap
+      - name: Cross-compile DiskMap for arm64
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             export RELEASE_VERSION="${GITHUB_REF_NAME#v}"

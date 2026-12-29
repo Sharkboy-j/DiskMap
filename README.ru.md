@@ -38,6 +38,7 @@ DiskMap учитывает выделенные блоки и делит раз�
 Для локальной сборки нужны Xcode Command Line Tools и стабильный Rust с Cargo, rustfmt и Clippy.
 
 ```sh
+rustup target add aarch64-apple-darwin
 make lint
 make app
 open build/DiskMap.app
