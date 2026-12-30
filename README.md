@@ -31,7 +31,9 @@ The map fills in as DiskMap scans. The bottom bar shows the current path, file c
 
 Both screenshots use sample files. DiskMap counts allocated blocks and divides hard-linked files across their names. APFS clones, snapshots, protected folders and filesystem overhead can cause differences from the volume usage bar. The startup scan skips other volumes and symbolic links. Moving an item to Trash does not immediately free space. If access is denied, DiskMap asks Finder to move the item to Trash. Permanent deletion may prompt for administrator credentials. macOS can still block protected items.
 
-Scan results stay in memory. Sparkle checks the latest public GitHub release daily and can install updates automatically when the app quits. It verifies the signed feed and downloaded ZIP. No file list is sent to GitHub. Install the first official release manually if you have an older build without Sparkle.
+The processor menu shows the number of scan threads. Choose Automatic (up to 8) or select 1–8 threads. Changing this setting restarts the scan.
+
+The full map stays in memory. DiskMap saves a local preview with names and sizes of larger items on the startup disk. A cached preview is read-only and disappears as live results arrive. Turn off **Cache disk preview** in the processor menu to delete the preview and stop saving it. Sparkle checks the latest public GitHub release daily and can install updates automatically when the app quits. It verifies the signed feed and downloaded ZIP. No file list is sent to GitHub. Install the first official release manually if you have an older build without Sparkle.
 
 ## Local MCP server
 

@@ -1,8 +1,13 @@
+mod bulk;
+mod cache;
+mod pool;
+
 use eframe::egui;
 use notify::{RecursiveMode, Watcher};
+use objc2_foundation::{NSString, NSUserDefaults};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, Metadata};
+use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -10,7 +15,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Clone, Default)]
 pub struct Entry {
@@ -63,9 +68,11 @@ impl Entry {
 
     fn finish(&mut self) {
         let folder = self.contents();
-        folder
-            .items
-            .sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+        let order = |a: &Entry, b: &Entry| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name));
+        if folder.items.len() > 1 && folder.items.is_sorted_by(|a, b| order(a, b).is_le()) == false
+        {
+            folder.items.sort_unstable_by(order);
+        }
         folder.files = 0;
         folder.skipped = folder.errors;
         let mut total = 0;
@@ -84,6 +91,7 @@ impl Entry {
 
 #[derive(Clone)]
 pub struct Snapshot {
+    pub cached: bool,
     pub tree: Entry,
     pub scanning: Option<PathBuf>,
     pub fraction: Option<f32>,
@@ -137,8 +145,53 @@ struct Shared {
     paused: AtomicBool,
 }
 
+impl Shared {
+    fn stopped(&self) -> bool {
+        while self.paused.load(Ordering::Relaxed) && self.stopped.load(Ordering::Relaxed) == false {
+            thread::sleep(Duration::from_millis(100));
+        }
+        self.stopped.load(Ordering::Relaxed)
+    }
+}
+
+pub fn thread_setting() -> usize {
+    NSUserDefaults::standardUserDefaults()
+        .integerForKey(&NSString::from_str("ScanThreads"))
+        .clamp(0, 8) as usize
+}
+
+pub fn set_threads(count: usize) {
+    NSUserDefaults::standardUserDefaults()
+        .setInteger_forKey(count as isize, &NSString::from_str("ScanThreads"));
+}
+
+pub fn cache_enabled() -> bool {
+    NSUserDefaults::standardUserDefaults().boolForKey(&NSString::from_str("PreviewDisabled"))
+        == false
+}
+
+pub fn set_cache(enabled: bool) {
+    NSUserDefaults::standardUserDefaults()
+        .setBool_forKey(enabled == false, &NSString::from_str("PreviewDisabled"));
+    if enabled == false {
+        cache::clear();
+    }
+}
+
+pub fn thread_count() -> usize {
+    let count = thread_setting();
+    if count != 0 {
+        return count;
+    }
+
+    std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(8)
+}
+
 pub struct Scan {
     pub root: PathBuf,
+    pub threads: usize,
     shared: Arc<Shared>,
 }
 
@@ -152,6 +205,7 @@ impl Scan {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
+            threads: thread_count(),
             shared: Arc::default(),
         }
     }
@@ -162,9 +216,8 @@ impl Scan {
             device: 0,
             shared: self.shared.clone(),
             ctx: ctx.clone(),
-            last_send: Instant::now(),
             watching: false,
-            stack: Vec::new(),
+            threads: self.threads,
             visited: 0,
             estimated: None,
         };
@@ -176,6 +229,10 @@ impl Scan {
     }
 
     pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.display_snapshot().filter(|s| s.cached == false)
+    }
+
+    pub fn display_snapshot(&self) -> Option<Arc<Snapshot>> {
         self.shared.latest.lock().unwrap().clone()
     }
 
@@ -207,9 +264,8 @@ struct Worker {
     device: u64,
     shared: Arc<Shared>,
     ctx: egui::Context,
-    last_send: Instant,
     watching: bool,
-    stack: Vec<Entry>,
+    threads: usize,
     visited: u64,
     estimated: Option<u64>,
 }
@@ -240,6 +296,7 @@ impl Worker {
         let root = self.root.clone();
         let mut tree = Entry::default();
         let mut rescan = true;
+        let limited = cache::enabled(&root).then(crate::mac::disk_access_limited);
         while self.stopped() == false {
             let Some(meta) = root.symlink_metadata().ok().filter(Metadata::is_dir) else {
                 self.watching = false;
@@ -250,9 +307,21 @@ impl Worker {
                 self.device = meta.dev();
                 self.visited = 0;
                 self.estimated = crate::mac::estimated_objects(&root);
-                tree = self.read_folder(&root, Entry::from_metadata(&root, &meta), true);
+                if tree.folder.is_none()
+                    && let Some(limited) = limited
+                    && let Some(preview) = cache::load(self.device, meta.ino(), limited)
+                {
+                    self.publish(preview, Some(root.clone()), true);
+                }
+                tree = self.parallel(Entry::from_metadata(&root, &meta));
                 if self.stopped() {
                     return;
+                }
+                if let Some(limited) = limited
+                    && cache::enabled(&root)
+                    && tree.bytes > 0
+                {
+                    cache::save(&tree, self.device, limited);
                 }
                 self.send(tree.clone(), None);
             }
@@ -272,16 +341,16 @@ impl Worker {
     }
 
     fn stopped(&self) -> bool {
-        while self.shared.paused.load(Ordering::Relaxed)
-            && self.shared.stopped.load(Ordering::Relaxed) == false
-        {
-            thread::sleep(Duration::from_millis(100));
-        }
-        self.shared.stopped.load(Ordering::Relaxed)
+        self.shared.stopped()
     }
 
     fn send(&mut self, tree: Entry, scanning: Option<PathBuf>) {
+        self.publish(tree, scanning, false);
+    }
+
+    fn publish(&mut self, tree: Entry, scanning: Option<PathBuf>, cached: bool) {
         let snapshot = Snapshot {
+            cached,
             unavailable: tree.folder.is_none(),
             tree,
             fraction: self
@@ -293,74 +362,25 @@ impl Worker {
         };
         *self.shared.latest.lock().unwrap() = Some(Arc::new(snapshot));
         self.ctx.request_repaint();
-        self.last_send = Instant::now();
     }
 
-    fn progress(&mut self, path: &Path) {
-        // Копируем только открытые папки. Готовые поддеревья разделяются с интерфейсом через Arc.
-        let mut partial = None;
-        for ancestor in self.stack.iter().rev() {
-            let mut copy = ancestor.clone();
-            if let Some(child) = partial {
-                copy.contents().items.push(child);
-            }
-            copy.finish();
-            partial = Some(copy);
-        }
-        if let Some(tree) = partial {
-            self.send(tree, Some(path.to_owned()));
-        }
-    }
-
-    fn read_folder(&mut self, path: &Path, mut folder: Entry, initial: bool) -> Entry {
-        let Ok(entries) = fs::read_dir(path) else {
-            folder.contents().errors = 1;
-            folder.finish();
-            return folder;
-        };
-        self.stack.push(folder);
-        for result in entries {
-            if self.stopped() {
-                break;
-            }
-            if initial {
-                self.visited += 1;
-                if self.last_send.elapsed() >= Duration::from_millis(350) {
-                    self.progress(path);
+    fn read_new(&self, path: &Path, mut entry: Entry, buf: &mut [u8]) -> Entry {
+        if entry.folder.is_some() {
+            let listing = bulk::list(&self.root, path, self.device, &self.shared, buf);
+            let folder = entry.contents();
+            folder.errors = listing.errors;
+            folder.items = listing.files;
+            for child in listing.dirs {
+                if self.stopped() {
+                    break;
                 }
+                folder
+                    .items
+                    .push(self.read_new(&path.join(child.name.as_ref()), child, buf));
             }
-            let item = result.and_then(|entry| {
-                let path = entry.path();
-                if excluded(&self.root, &path) {
-                    return Ok(None);
-                }
-                let meta = entry.metadata()?;
-                Ok(self.read_item(&path, &meta, initial))
-            });
-            let current = self.stack.last_mut().unwrap().contents();
-            match item {
-                Ok(Some(item)) => current.items.push(item),
-                Err(_) => current.errors += 1,
-                Ok(None) => {}
-            }
+            entry.finish();
         }
-        let mut folder = self.stack.pop().unwrap();
-        folder.finish();
-        folder.contents().items.shrink_to_fit();
-        folder
-    }
-
-    fn read_item(&mut self, path: &Path, meta: &Metadata, initial: bool) -> Option<Entry> {
-        if meta.dev() != self.device {
-            return None;
-        }
-        if meta.is_dir() {
-            Some(self.read_folder(path, Entry::from_metadata(path, meta), initial))
-        } else if meta.is_file() {
-            Some(Entry::from_metadata(path, meta))
-        } else {
-            None
-        }
+        entry
     }
 
     fn update(&mut self, path: &Path, folder: &mut Entry, changes: Changes) -> bool {
@@ -394,7 +414,11 @@ impl Worker {
                 folder.contents().items.swap_remove(i);
                 modified = true;
             }
-            if let Some(item) = meta.and_then(|meta| self.read_item(&target, &meta, false)) {
+            if let Some(meta) = meta.filter(|m| m.is_file() || m.is_dir()) {
+                let mut item = Entry::from_metadata(&target, &meta);
+                if meta.is_dir() {
+                    item = self.read_new(&target, item, &mut vec![0; 65536]);
+                }
                 folder.contents().items.push(item);
                 modified = true;
             }

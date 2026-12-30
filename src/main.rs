@@ -484,6 +484,37 @@ impl DiskMap {
                 });
             }
             self.mcp.menu(ui);
+            ui.menu_button(format!("{} {}", icon::CPU, self.scan.threads), |ui| {
+                ui.strong(tr!("Потоки сканирования", "Scan threads"));
+                let setting = scan::thread_setting();
+                let mut selected = setting;
+                ui.selectable_value(&mut selected, 0, tr!("Автоматически", "Automatic"));
+                ui.horizontal(|ui| {
+                    for count in 1..=8 {
+                        ui.selectable_value(&mut selected, count, count.to_string());
+                    }
+                });
+                ui.small(tr!(
+                    "Смена числа потоков перезапустит сканирование.",
+                    "Changing the thread count restarts the scan."
+                ));
+                if selected != setting {
+                    scan::set_threads(selected);
+                    input.action = Some(Action::Scan(self.scan.root.clone()));
+                    ui.close_menu();
+                }
+                ui.separator();
+                let mut cache = scan::cache_enabled();
+                if ui
+                    .checkbox(
+                        &mut cache,
+                        tr!("Кешировать обзор диска", "Cache disk preview"),
+                    )
+                    .changed()
+                {
+                    scan::set_cache(cache);
+                }
+            });
             if button(ui, icon::HOUSE, tr!("Домашняя папка", "Home folder"), true)
                 && let Some(home) = std::env::home_dir()
             {
@@ -589,7 +620,11 @@ impl DiskMap {
                 }
             } else if scanning {
                 ui.add(Spinner::new().size(14.0).color(ACCENT));
-                ui.label(tr!("Сканирование", "Scanning"));
+                ui.label(if snapshot.is_some_and(|s| s.cached) {
+                    tr!("Кеш · обновление", "Cached · refreshing")
+                } else {
+                    tr!("Сканирование", "Scanning")
+                });
                 if let Some(fraction) = fraction {
                     ui.label(RichText::new(format!("≈ {:.0} %", fraction * 100.0)).color(ACCENT))
                         .on_hover_text(
@@ -815,7 +850,7 @@ impl eframe::App for DiskMap {
             return;
         }
         if self.menu == false
-            && let Some(snapshot) = self.scan.snapshot()
+            && let Some(snapshot) = self.scan.display_snapshot()
         {
             self.snapshot = Some(snapshot);
         }
@@ -854,6 +889,9 @@ impl eframe::App for DiskMap {
             .resizable(false)
             .frame(Frame::none().fill(SURFACE).inner_margin(14.0))
             .show(ctx, |ui| {
+                if self.snapshot.as_ref().is_some_and(|s| s.cached) {
+                    ui.disable();
+                }
                 if let Some(current) = current {
                     sidebar(
                         ui,
@@ -868,6 +906,9 @@ impl eframe::App for DiskMap {
         CentralPanel::default()
             .frame(Frame::none().fill(BACKGROUND).inner_margin(12.0))
             .show(ctx, |ui| {
+                if self.snapshot.as_ref().is_some_and(|s| s.cached) {
+                    ui.disable();
+                }
                 if let Some(current) = current {
                     if let Some((total, free)) = self.snapshot.as_ref().and_then(|s| s.capacity) {
                         capacity(ui, total, free);
