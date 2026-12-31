@@ -61,6 +61,43 @@ jobs:
             build/appcast.xml
             build/SHA256SUMS
 
+  verify:
+    needs: build
+    runs-on: [self-hosted, linux, ARM64, atom]
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build.outputs.packages }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/diskmap
+      - name: Verify the Sparkle feed against the packaged app
+        working-directory: ${{ runner.temp }}/diskmap
+        shell: python3 {0}
+        run: |
+          import os
+          import plistlib
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.removeprefix("v")
+          archive = Path(f"DiskMap-{version}-arm64.zip")
+          url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/{archive.name}"
+          item = ET.parse("appcast.xml").find("./channel/item")
+          sparkle = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+          enclosure = item.find("enclosure")
+          if enclosure.get("url") != url or enclosure.get("length") != str(archive.stat().st_size):
+              raise SystemExit("Sparkle download URL or size does not match the ZIP")
+          with ZipFile(archive) as package:
+              info = plistlib.loads(package.read("DiskMap.app/Contents/Info.plist"))
+          versions = (item.findtext(sparkle + "version"), item.findtext(sparkle + "shortVersionString"),
+                      info["CFBundleVersion"], info["CFBundleShortVersionString"])
+          if any(release != version for release in versions):
+              raise SystemExit("Tag, Sparkle feed and bundle versions do not match")
+
   sign:
     needs: build
     if: github.ref_type == 'tag'
@@ -92,7 +129,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [build, sign]
+    needs: [build, sign, verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write
